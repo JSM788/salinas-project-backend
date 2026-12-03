@@ -230,7 +230,69 @@ export class VisitsService {
     );
   }
 
-  close(principal: Principal, key: string, id: string, input: CloseVisitDto) {
+  async close(principal: Principal, key: string, id: string, input: CloseVisitDto) {
+    let uploadedEvidence: { r2Url: string; mimeType: string } | null = null;
+
+    if (input.attachment) {
+      const preflight = await this.prisma.readTransaction(async (tx) => {
+        const existingOp = await tx.operation.findUnique({
+          where: {
+            companyId_membershipId_key: {
+              companyId: principal.companyId,
+              membershipId: principal.membershipId,
+              key,
+            },
+          },
+          select: { key: true },
+        });
+        if (existingOp) return { alreadyProcessed: true as const, visit: null };
+
+        const visit = await tx.visit.findFirst({
+          where: {
+            companyId: principal.companyId,
+            membershipId: principal.membershipId,
+            id,
+          },
+          include: { customer: true, branch: true },
+        });
+        if (!visit) reject('visit_not_found');
+        if (visit.status !== 'active') reject('visit_not_active');
+        return { alreadyProcessed: false as const, visit };
+      });
+
+      if (!preflight.alreadyProcessed && preflight.visit) {
+        const visit = preflight.visit;
+        const coords =
+          visit.checkInLatitude && visit.checkInLongitude
+            ? `${visit.checkInLatitude.toFixed(5)}, ${visit.checkInLongitude.toFixed(5)}`
+            : visit.branch?.latitude && visit.branch?.longitude
+              ? `${visit.branch.latitude.toFixed(5)}, ${visit.branch.longitude.toFixed(5)}`
+              : null;
+
+        const watermarkResult = await watermarkService.applyWatermark(
+          input.attachment.base64,
+          input.attachment.mimeType,
+          {
+            timestamp: new Date().toISOString().replace('T', ' ').slice(0, 16),
+            coordinates: coords,
+            customerName: visit.customer?.name || 'Cliente Salinas',
+            district: visit.branch?.district,
+            advisor: principal.email,
+          },
+        );
+
+        const r2Url = await storage.uploadBase64(
+          watermarkResult.base64,
+          watermarkResult.mimeType,
+          'visits',
+        );
+        if (!r2Url) {
+          reject('storage_upload_failed');
+        }
+        uploadedEvidence = { r2Url, mimeType: watermarkResult.mimeType };
+      }
+    }
+
     return this.commands.execute(
       principal,
       key,
@@ -243,7 +305,6 @@ export class VisitsService {
         };
         const visit = await tx.visit.findFirst({
           where: { ...where, id },
-          include: { customer: true, branch: true },
         });
         if (!visit) reject('visit_not_found');
         if (
@@ -272,42 +333,13 @@ export class VisitsService {
             ...(input.audit ? { audit: input.audit } : {}),
           },
         });
-        if (input.attachment) {
-          // Marca de agua incrustada directamente en los píxeles de la foto
-          const coords = visit.checkInLatitude && visit.checkInLongitude
-            ? `${visit.checkInLatitude.toFixed(5)}, ${visit.checkInLongitude.toFixed(5)}`
-            : visit.branch?.latitude && visit.branch?.longitude
-              ? `${visit.branch.latitude.toFixed(5)}, ${visit.branch.longitude.toFixed(5)}`
-              : null;
-
-          const watermarkResult = await watermarkService.applyWatermark(
-            input.attachment.base64,
-            input.attachment.mimeType,
-            {
-              timestamp: new Date().toISOString().replace('T', ' ').slice(0, 16),
-              coordinates: coords,
-              customerName: visit.customer?.name || 'Cliente Salinas',
-              district: visit.branch?.district,
-              advisor: principal.email,
-            },
-          );
-
-          // Subida EXCLUSIVA a Cloudflare R2 con el MIME type real del buffer resultante
-          const r2Url = await storage.uploadBase64(
-            watermarkResult.base64,
-            watermarkResult.mimeType,
-            'visits',
-          );
-          if (!r2Url) {
-            reject('storage_upload_failed');
-          }
-
+        if (uploadedEvidence) {
           await tx.visitEvidence.create({
             data: {
               ...where,
               visitId: id,
-              mimeType: watermarkResult.mimeType,
-              content: Buffer.from(r2Url, 'utf-8'),
+              mimeType: uploadedEvidence.mimeType,
+              content: Buffer.from(uploadedEvidence.r2Url, 'utf-8'),
             },
           });
         }
