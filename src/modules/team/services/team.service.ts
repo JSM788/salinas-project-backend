@@ -16,6 +16,7 @@ import { InvitationsService } from '../../invitations/invitations.service';
 import { MailService } from '../../mail/mail.service';
 import { storage } from '../../../common/storage.service';
 import { WorkdaysService } from '../../field-operations/workdays/services/workdays.service';
+import { relinkPendingOrdersByPhone } from '../../orders/services/relink-pending-orders';
 
 @Injectable()
 export class TeamService {
@@ -80,6 +81,15 @@ export class TeamService {
         const emailChanged = member.user.email !== input.email;
         if (emailChanged) await revokeAccessLinks(tx, member.userId, principal.userId, 'email_changed');
         await tx.user.update({ where: { id: member.userId }, data: input });
+        if (member.active) {
+          await relinkPendingOrdersByPhone(tx, {
+            companyId,
+            membershipId,
+            phone: input.phone,
+            displayName: input.displayName,
+            email: input.email,
+          });
+        }
         if (emailChanged) {
           await tx.session.deleteMany({ where: { membership: { userId: member.userId } } });
           if (member.active && member.user.passwordHash === null)

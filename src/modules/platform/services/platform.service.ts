@@ -12,6 +12,7 @@ import { TenantResolver } from "../../../common/guards/tenant-routing.module";
 import { reject, rejectField, isUniqueConstraint } from "../../../common/errors/application-error";
 import { CredentialsService } from "../../identity/services/credentials.service";
 import { storage } from "../../../common/storage.service";
+import { relinkPendingOrdersByPhone } from "../../orders/services/relink-pending-orders";
 import {
   CompanyInput,
   CompanyEditInput,
@@ -391,6 +392,13 @@ export class PlatformService {
         user: { create: { email, displayName: input.displayName, dni: input.dni ?? null, phone: input.phone, passwordHash: null } },
       }, include: { user: { select: memberUserSelection } } });
       await this.invitations.issue(tx, companyId, member.id, principal.userId);
+      await relinkPendingOrdersByPhone(tx, {
+        companyId,
+        membershipId: member.id,
+        phone: input.phone,
+        displayName: input.displayName,
+        email,
+      });
       return { companyId, response: { ...memberResponse(member), invitationStatus: 'pending' as const, deliveryStatus: 'pending' as const } };
     }).then((response) => { this.mail.kick(); return response; }).catch((error: unknown) => {
       if (isUniqueConstraint(error, 'User', ['email'], 'users_email_key'))
@@ -514,6 +522,15 @@ export class PlatformService {
             },
             include: { user: { select: memberUserSelection }, invitations: memberInvitationSelection },
           });
+          if (updated.active) {
+            await relinkPendingOrdersByPhone(tx, {
+              companyId,
+              membershipId,
+              phone: input.phone,
+              displayName: input.displayName,
+              email: logicalInput.email,
+            });
+          }
           if (
             roleChanged ||
             member.user.email !== logicalInput.email ||
