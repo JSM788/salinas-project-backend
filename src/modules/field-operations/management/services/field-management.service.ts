@@ -301,7 +301,7 @@ export class FieldManagementService {
         member_email: day.membership.user.email,
         member_role: day.role,
       })), total, filters);
-    });
+    }, true);
   }
 
   evidence(principal: Principal, id: string) {
