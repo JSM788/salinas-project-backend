@@ -126,6 +126,7 @@ export const memberResponseSchema = z.object({
   email: z.email(),
   role: membershipRoleSchema,
   active: z.boolean(),
+  visitLimitOverride: z.number().int().min(1).max(31).nullable().optional(),
   activatedAt: z.iso.datetime({offset:true}).nullable(),
   passwordChangedAt: z.iso.datetime({offset:true}).nullable(),
   isPlatformOwner: z.boolean(),

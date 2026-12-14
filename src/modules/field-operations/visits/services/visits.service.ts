@@ -7,6 +7,7 @@ import { businessDate, databaseDate } from '../../../../common/business-date';
 import { reject } from '../../../../common/errors/application-error';
 import { FieldCommandsService } from '../../services/field-commands.service';
 import { businessDateWindow } from '../../management/services/business-date-window';
+import { getBranchQuotaSnapshots } from '../../services/visit-quota';
 import { evaluateCheckInGeofence } from './geofence';
 import {
   CheckInDto,
@@ -86,6 +87,18 @@ export class VisitsService {
           if (sameDayVisit) {
             reject('customer_visit_today_conflict');
           }
+        }
+
+        const quota = await getBranchQuotaSnapshots(tx, {
+          companyId: principal.companyId,
+          membershipId: principal.membershipId,
+          branchIds: [branch.id],
+          referenceDate: dateStr,
+          timeZone: principal.timeZone,
+        });
+        const snap = quota.getSnapshot(branch.id);
+        if (snap.limit !== null && snap.used + 1 > snap.limit) {
+          reject('visit_frequency_limit_reached');
         }
         const activeWorkday = await tx.workday.findFirst({
           where: { ...where, status: 'active' },
@@ -262,22 +275,29 @@ export class VisitsService {
 
       if (!preflight.alreadyProcessed && preflight.visit) {
         const visit = preflight.visit;
+        const lat =
+          input.latitude ?? visit.checkInLatitude ?? visit.branch?.latitude ?? null;
+        const lng =
+          input.longitude ?? visit.checkInLongitude ?? visit.branch?.longitude ?? null;
         const coords =
-          visit.checkInLatitude && visit.checkInLongitude
-            ? `${visit.checkInLatitude.toFixed(5)}, ${visit.checkInLongitude.toFixed(5)}`
-            : visit.branch?.latitude && visit.branch?.longitude
-              ? `${visit.branch.latitude.toFixed(5)}, ${visit.branch.longitude.toFixed(5)}`
-              : null;
+          lat != null && lng != null ? `${lat.toFixed(5)}, ${lng.toFixed(5)}` : null;
 
+        const now = new Date();
         const watermarkResult = await watermarkService.applyWatermark(
           input.attachment.base64,
           input.attachment.mimeType,
           {
-            timestamp: new Date().toISOString().replace('T', ' ').slice(0, 16),
+            timestamp: now.toISOString().replace('T', ' ').slice(0, 16),
+            capturedAt: now,
+            timeZone: principal.timeZone || 'America/Lima',
             coordinates: coords,
-            customerName: visit.customer?.name || 'Cliente Salinas',
+            latitude: lat,
+            longitude: lng,
+            customerName: visit.customer?.name || 'Cliente',
+            address: visit.branch?.address,
             district: visit.branch?.district,
             advisor: principal.email,
+            verificationCode: visit.id.slice(0, 10).toUpperCase(),
           },
         );
 

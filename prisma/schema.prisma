@@ -19,6 +19,9 @@ model Company {
   timeZone             String               @default("UTC") @map("time_zone")
   status               String               @default("active")
   suspendedAt          DateTime?            @map("suspended_at") @db.Timestamptz(6)
+  visitLimitPeriod     String               @default("monthly") @map("visit_limit_period")
+  visitLimitDefault    Int                  @default(1) @map("visit_limit_default")
+  visitLimitMode       String               @default("approval") @map("visit_limit_mode")
   memberships          Membership[]
   customers            Customer[]
   customerBranches     CustomerBranch[]
@@ -27,6 +30,8 @@ model Company {
   integrations         CompanyIntegration[]
   trackedOrders        TrackedOrder[]
   pauseReasons         PauseReason[]
+  closeReasons         CloseReason[]
+  visitQuotaRequests   VisitQuotaRequest[]
 
   @@index([createdAt(sort: Desc), id])
   @@map("companies")
@@ -89,6 +94,7 @@ model Membership {
   role                     String
   canManageCustomers       Boolean                 @default(false) @map("can_manage_customers")
   canManageFieldOperations Boolean                 @default(false) @map("can_manage_field_operations")
+  visitLimitOverride       Int?                    @map("visit_limit_override")
   transitionVersion        Int                     @default(0) @map("transition_version")
   createdAt                DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
   invitations              Invitation[]
@@ -103,6 +109,9 @@ model Membership {
   auditEntries             AuditEntry[]
   trackedOrders            TrackedOrder[]
   workdayPauses            WorkdayPause[]
+  requestedVisitQuotas     VisitQuotaRequest[]     @relation("QuotaRequester")
+  reviewedVisitQuotas      VisitQuotaRequest[]     @relation("QuotaReviewer")
+  reviewedVisitQuotaItems  VisitQuotaRequestItem[] @relation("QuotaItemReviewer")
 
   @@unique([companyId, userId])
   @@unique([companyId, id])
@@ -180,6 +189,7 @@ model CustomerBranch {
   assignments       CustomerAssignment[]
   visits            Visit[]
   trackedOrders     TrackedOrder[]
+  quotaRequestItems VisitQuotaRequestItem[]
 
   @@unique([companyId, id])
   @@unique([companyId, customerId, name], map: "customer_branches_unique_name")
@@ -188,11 +198,12 @@ model CustomerBranch {
 }
 
 model CustomerAssignment {
-  companyId    String         @map("company_id") @db.Uuid
-  customerId   String         @map("customer_id") @db.Uuid
-  branchId     String         @map("branch_id") @db.Uuid
-  membershipId String         @map("membership_id") @db.Uuid
-  customer     Customer       @relation(fields: [companyId, customerId], references: [companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  companyId         String         @map("company_id") @db.Uuid
+  customerId        String         @map("customer_id") @db.Uuid
+  branchId          String         @map("branch_id") @db.Uuid
+  membershipId      String         @map("membership_id") @db.Uuid
+  monthlyVisitLimit Int?           @map("monthly_visit_limit")
+  customer          Customer       @relation(fields: [companyId, customerId], references: [companyId, id], onDelete: NoAction, onUpdate: NoAction)
   branch       CustomerBranch @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: NoAction, onUpdate: NoAction)
   membership   Membership     @relation(fields: [companyId, membershipId], references: [companyId, id], onDelete: NoAction, onUpdate: NoAction)
 
@@ -472,6 +483,19 @@ model PauseReason {
   @@map("pause_reasons")
 }
 
+model CloseReason {
+  id        String   @id @default(uuid()) @db.Uuid
+  companyId String   @map("company_id") @db.Uuid
+  name      String
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([companyId, id])
+  @@unique([companyId, name])
+  @@map("close_reasons")
+}
+
 model WorkdayPause {
   id             String       @id @default(uuid()) @db.Uuid
   companyId      String       @map("company_id") @db.Uuid
@@ -497,4 +521,49 @@ model WorkdayPause {
   @@unique([companyId, membershipId], where: { status: "active" }, map: "one_active_pause")
   @@index([companyId, workdayId, startedAt])
   @@map("workday_pauses")
+}
+
+model VisitQuotaRequest {
+  id                     String                  @id @default(uuid()) @db.Uuid
+  companyId              String                  @map("company_id") @db.Uuid
+  membershipId           String                  @map("membership_id") @db.Uuid
+  requestedLimit         Int                     @map("requested_limit")
+  reason                 String
+  status                 String                  @default("pending")
+  reviewedByMembershipId String?                 @map("reviewed_by_membership_id") @db.Uuid
+  reviewedAt             DateTime?               @map("reviewed_at") @db.Timestamptz(6)
+  reviewNotes            String?                 @map("review_notes")
+  createdAt              DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  company                Company                 @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  requester              Membership              @relation("QuotaRequester", fields: [companyId, membershipId], references: [companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  reviewer               Membership?             @relation("QuotaReviewer", fields: [companyId, reviewedByMembershipId], references: [companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  items                  VisitQuotaRequestItem[]
+
+  @@index([companyId, status, createdAt(sort: Desc)])
+  @@index([companyId, membershipId, status])
+  @@map("visit_quota_requests")
+}
+
+model VisitQuotaRequestItem {
+  id                     String            @id @default(uuid()) @db.Uuid
+  companyId              String            @map("company_id") @db.Uuid
+  requestId              String            @map("request_id") @db.Uuid
+  membershipId           String            @map("membership_id") @db.Uuid
+  customerId             String            @map("customer_id") @db.Uuid
+  branchId               String            @map("branch_id") @db.Uuid
+  previousLimit          Int               @map("previous_limit")
+  approvedLimit          Int?              @map("approved_limit")
+  status                 String            @default("pending")
+  reviewedByMembershipId String?           @map("reviewed_by_membership_id") @db.Uuid
+  reviewedAt             DateTime?         @map("reviewed_at") @db.Timestamptz(6)
+  reviewNotes            String?           @map("review_notes")
+  request                VisitQuotaRequest @relation(fields: [requestId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  branch                 CustomerBranch    @relation(fields: [companyId, branchId], references: [companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  reviewer               Membership?       @relation("QuotaItemReviewer", fields: [companyId, reviewedByMembershipId], references: [companyId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([requestId, branchId])
+  @@unique([companyId, membershipId, branchId], where: { status: "pending" }, map: "one_pending_quota_request_per_branch_member")
+  @@index([companyId, branchId, status])
+  @@index([companyId, status, requestId])
+  @@map("visit_quota_request_items")
 }

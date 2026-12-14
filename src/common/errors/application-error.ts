@@ -50,11 +50,31 @@ export const errorMessages = {
     'Visits cannot be scheduled for a completed workday date.',
   customer_already_scheduled_this_week:
     'A customer cannot be scheduled more than once in the same week.',
+  visit_frequency_limit_reached:
+    'Visit frequency limit reached for this customer in the selected period.',
+  quota_request_not_found:
+    'The visit frequency request was not found within this company.',
+  quota_request_already_reviewed:
+    'This visit frequency request has already been reviewed.',
+  quota_request_pending_exists:
+    'Ya existe una solicitud pendiente para uno o más de los locales seleccionados.',
+  quota_request_limit_not_higher:
+    'El límite solicitado debe superar el límite actual de todos los locales seleccionados.',
+  quota_request_item_not_found:
+    'El detalle de la solicitud no fue encontrado en esta empresa.',
+  quota_request_item_already_reviewed:
+    'Este cliente de la solicitud ya fue respondido.',
+  quota_request_limit_changed:
+    'El límite actual del local ya no coincide con el límite anterior de la solicitud. No se aplicó el cambio.',
+  close_reason_not_found: 'Close reason was not found within this company.',
+  close_reason_exists: 'A close reason with this name already exists.',
   invalid_evidence:
     'Evidence must be a matching JPEG, PNG or WebP image of at most 1 MiB.',
   tenant_host_unknown: 'The request hostname is not assigned to a company.',
   invalid_credentials:
-    'Credentials are invalid or the account is temporarily locked.',
+    'Correo o contraseña incorrectos.',
+  account_locked:
+    'Cuenta bloqueada temporalmente por demasiados intentos fallidos.',
   authentication_required: 'A valid active session is required.',
   existing_identity_password_mismatch:
     'The existing identity could not be verified.',
@@ -105,14 +125,19 @@ export class ApplicationError extends Error {
   constructor(
     public readonly code: ErrorCode,
     public readonly details?: FieldErrorDetail[],
+    message?: string,
   ) {
-    super(errorMessages[code]);
+    super(message ?? errorMessages[code]);
     this.name = 'ApplicationError';
   }
 }
 
-export function reject(code: ErrorCode, details?: FieldErrorDetail[]): never {
-  throw new ApplicationError(code, details);
+export function reject(
+  code: ErrorCode,
+  details?: FieldErrorDetail[],
+  message?: string,
+): never {
+  throw new ApplicationError(code, details, message);
 }
 
 export function rejectField(code: ErrorCode, path: (string | number)[]): never {

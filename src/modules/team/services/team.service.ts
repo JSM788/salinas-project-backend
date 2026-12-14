@@ -80,7 +80,14 @@ export class TeamService {
         if (duplicate && duplicate.id !== member.userId) rejectField('platform_identity_exists', ['email']);
         const emailChanged = member.user.email !== input.email;
         if (emailChanged) await revokeAccessLinks(tx, member.userId, principal.userId, 'email_changed');
-        await tx.user.update({ where: { id: member.userId }, data: input });
+        const { visitLimitOverride, ...userInput } = input;
+        await tx.user.update({ where: { id: member.userId }, data: userInput });
+        if (visitLimitOverride !== undefined) {
+          await tx.membership.update({
+            where: { id: membershipId },
+            data: { visitLimitOverride },
+          });
+        }
         if (member.active) {
           await relinkPendingOrdersByPhone(tx, {
             companyId,
@@ -153,10 +160,26 @@ export class TeamService {
 
   getCompanySettings(principal: Principal) {
     return this.prisma.readTransaction(async (tx) => {
-      await this.requireManager(tx, principal);
+      const session = await tx.session.findFirst({
+        where: {
+          tokenHash: principal.tokenHash,
+          companyId: principal.companyId,
+          membershipId: principal.membershipId,
+          expiresAt: { gt: new Date() },
+          membership: { active: true, company: { status: 'active' } },
+        },
+      });
+      if (!session) reject('authentication_required');
       const company = await tx.company.findUnique({
         where: { id: principal.companyId },
-        select: { id: true, name: true, timeZone: true },
+        select: {
+          id: true,
+          name: true,
+          timeZone: true,
+          visitLimitPeriod: true,
+          visitLimitDefault: true,
+          visitLimitMode: true,
+        },
       });
       if (!company) reject('platform_company_not_found');
 
@@ -177,6 +200,9 @@ export class TeamService {
         digitalDisconnectionHour: extra.digitalDisconnectionHour ?? '23:59',
         autoCloseRemainingVisits: extra.autoCloseRemainingVisits ?? true,
         antiMockGpsRequired: extra.antiMockGpsRequired ?? true,
+        visitLimitPeriod: company.visitLimitPeriod as 'none' | 'weekly' | 'monthly',
+        visitLimitDefault: company.visitLimitDefault,
+        visitLimitMode: company.visitLimitMode as 'block' | 'approval',
       });
     });
   }
@@ -211,8 +237,24 @@ export class TeamService {
         data: {
           timeZone: input.timeZone,
           ...(input.name ? { name: input.name } : {}),
+          ...(input.visitLimitPeriod !== undefined
+            ? { visitLimitPeriod: input.visitLimitPeriod }
+            : {}),
+          ...(input.visitLimitDefault !== undefined
+            ? { visitLimitDefault: input.visitLimitDefault }
+            : {}),
+          ...(input.visitLimitMode !== undefined
+            ? { visitLimitMode: input.visitLimitMode }
+            : {}),
         },
-        select: { id: true, name: true, timeZone: true },
+        select: {
+          id: true,
+          name: true,
+          timeZone: true,
+          visitLimitPeriod: true,
+          visitLimitDefault: true,
+          visitLimitMode: true,
+        },
       });
 
       const extended = {
@@ -228,6 +270,9 @@ export class TeamService {
         companyId: updated.id,
         name: updated.name,
         timeZone: updated.timeZone,
+        visitLimitPeriod: updated.visitLimitPeriod as 'none' | 'weekly' | 'monthly',
+        visitLimitDefault: updated.visitLimitDefault,
+        visitLimitMode: updated.visitLimitMode as 'block' | 'approval',
         ...extended,
       });
 

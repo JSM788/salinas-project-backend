@@ -3,6 +3,7 @@ import { Prisma } from '../../../generated/prisma/client';
 import { PrismaService, Transaction } from '../../../database/prisma.service';
 import { Principal } from '../../../common/types/principal';
 import { reject, rejectField } from '../../../common/errors/application-error';
+import { isFieldOperatorRole } from '../../../common/web-access-policy';
 import {
   AssignCustomersDto,
   CreateCustomerDto,
@@ -15,6 +16,10 @@ import {
 } from '../dto/customer.dto';
 import { pageResult } from '../../../common/pagination';
 import { businessDate } from '../../../common/business-date';
+import {
+  getBranchesAssignmentsQuotaLookup,
+  getBranchQuotaSnapshots,
+} from '../../field-operations/services/visit-quota';
 
 const includeBranchDetails = {
   customer: true,
@@ -93,6 +98,7 @@ function branchResponse(branch: BranchWithDetails) {
       email: assignment.membership.user.email,
       displayName: assignment.membership.user.displayName,
       role: assignment.membership.role,
+      monthlyVisitLimit: assignment.monthlyVisitLimit ?? null,
     })),
   });
 }
@@ -183,18 +189,33 @@ export class CustomersService {
         }
       }
 
+      const quotaLookup = await getBranchQuotaSnapshots(tx, {
+        companyId: principal.companyId,
+        membershipId: principal.membershipId,
+        branchIds,
+        timeZone: principal.timeZone,
+      });
+
       return pageResult(
-        items.map((b) => ({
-          id: b.id,
-          customerId: b.customerId,
-          branchId: b.id,
-          branchName: b.name,
-          name: b.customer.name,
-          address: b.address,
-          latitude: b.latitude,
-          longitude: b.longitude,
-          conflictVisit: conflictMap.get(b.id) ?? null,
-        })),
+        items.map((b) => {
+          const snap = quotaLookup.getSnapshot(b.id);
+          return {
+            id: b.id,
+            customerId: b.customerId,
+            branchId: b.id,
+            branchName: b.name,
+            name: b.customer.name,
+            address: b.address,
+            latitude: b.latitude,
+            longitude: b.longitude,
+            conflictVisit: conflictMap.get(b.id) ?? null,
+            visitCount: snap.used,
+            visitLimit: snap.limit,
+            visitLimitPeriod: snap.period,
+            visitLimitMode: snap.mode,
+            pendingRequestedLimit: snap.pendingRequestedLimit,
+          };
+        }),
         total,
         filters,
       );
@@ -261,19 +282,92 @@ export class CustomersService {
     };
   }
 
+  private canReadCustomers(principal: Principal): boolean {
+    return (
+      principal.permissions?.includes('manage_customers') === true ||
+      isFieldOperatorRole(principal.role)
+    );
+  }
+
   async list(principal: Principal, filters: CustomerFilters = customerFiltersSchema.parse({})) {
-    this.authorize(principal);
+    if (!this.canReadCustomers(principal)) {
+      reject('customer_management_forbidden');
+    }
+    const isFieldUser = isFieldOperatorRole(principal.role);
+    const effectiveFilters: CustomerFilters = isFieldUser
+      ? { ...filters, membershipId: principal.membershipId, assignment: 'assigned' }
+      : filters;
+
     return this.prisma.readTransaction(async (tx) => {
-      const where = this.branchWhere(principal, filters);
+      const where = this.branchWhere(principal, effectiveFilters);
       const total = await tx.customerBranch.count({ where });
       const branches = await tx.customerBranch.findMany({
         where,
         include: includeBranchDetails,
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        skip: (filters.page - 1) * filters.pageSize,
-        take: filters.pageSize,
+        skip: (effectiveFilters.page - 1) * effectiveFilters.pageSize,
+        take: effectiveFilters.pageSize,
       });
-      return pageResult(branches.map(branchResponse), total, filters);
+
+      const quotaMembershipId =
+        isFieldUser
+          ? principal.membershipId
+          : effectiveFilters.membershipId ?? null;
+
+      const quotaLookup = quotaMembershipId
+        ? await getBranchQuotaSnapshots(tx, {
+            companyId: principal.companyId,
+            membershipId: quotaMembershipId,
+            branchIds: branches.map((b) => b.id),
+            timeZone: principal.timeZone,
+          })
+        : null;
+
+      const assignmentsQuotaLookup = !isFieldUser
+        ? await getBranchesAssignmentsQuotaLookup(tx, {
+            companyId: principal.companyId,
+            branchIds: branches.map((b) => b.id),
+            timeZone: principal.timeZone,
+          })
+        : null;
+
+      return pageResult(
+        branches.map((branch) => {
+          const serialized = branchResponse(branch);
+          const enrichedAssignments = assignmentsQuotaLookup
+            ? serialized.assignments.map((a, idx) => {
+                const rawAssignment = branch.assignments[idx];
+                const q = assignmentsQuotaLookup.getAssignmentQuota({
+                  membershipId: a.membershipId,
+                  branchId: branch.id,
+                  memberOverride:
+                    rawAssignment?.membership?.visitLimitOverride ?? null,
+                  assignmentLimit: a.monthlyVisitLimit ?? null,
+                });
+                return { ...a, ...q };
+              })
+            : serialized.assignments;
+
+          if (!quotaLookup) {
+            return {
+              ...serialized,
+              assignments: enrichedAssignments,
+            };
+          }
+          const snap = quotaLookup.getSnapshot(branch.id);
+          return {
+            ...serialized,
+            assignments: enrichedAssignments,
+            visitCount: snap.used,
+            visitLimit: snap.limit,
+            visitLimitPeriod: snap.period,
+            visitLimitMode: snap.mode,
+            pendingRequestedLimit: snap.pendingRequestedLimit,
+          };
+        }),
+        total,
+        effectiveFilters,
+      );
     });
   }
 
@@ -312,11 +406,15 @@ export class CustomersService {
   }
 
   async assignees(principal: Principal, filters: CustomerFilters = customerFiltersSchema.parse({})) {
-    this.authorize(principal);
+    if (!this.canReadCustomers(principal)) {
+      reject('customer_management_forbidden');
+    }
+    const isFieldUser = isFieldOperatorRole(principal.role);
     return this.prisma.readTransaction(async (tx) => {
       const where: Prisma.MembershipWhereInput = {
         companyId: principal.companyId,
         active: true,
+        ...(isFieldUser ? { id: principal.membershipId } : {}),
         role: filters.role ?? { in: ['commercial', 'merchandiser'] },
         ...(filters.search
           ? {

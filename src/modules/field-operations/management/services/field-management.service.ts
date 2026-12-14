@@ -5,6 +5,7 @@ import {
 } from '../../../../database/prisma.service';
 import { Principal } from '../../../../common/types/principal';
 import { reject, rejectField } from '../../../../common/errors/application-error';
+import { isFieldOperatorRole } from '../../../../common/web-access-policy';
 import { businessDate, databaseDate, localTimeToUtc } from '../../../../common/business-date';
 import { FieldCommandsService } from '../../services/field-commands.service';
 import { visitResponse } from '../../visits/dto/visit.dto';
@@ -20,12 +21,25 @@ import {
   TeamSchedule,
   fieldMemberSchema,
   SyncWeeklyRoutesDto,
+  CreateQuotaRequestDto,
+  QuotaRequestQueryDto,
+  ReviewQuotaRequestDto,
+  ReviewQuotaRequestItemDto,
+  quotaRequestItemRowSchema,
+  quotaRequestResponseSchema,
 } from '../dto/field-management.dto';
 import {
   businessDateWindow,
   businessWeekKey,
   businessWeekWindow,
 } from './business-date-window';
+import {
+  getBranchQuotaSnapshots,
+  getMemberBranchUsageInPeriod,
+  normalizeVisitPolicy,
+  periodKeyForDate,
+  resolveEffectiveLimit,
+} from '../../services/visit-quota';
 import { Prisma } from '../../../../generated/prisma/client';
 import { pageResult } from '../../../../common/pagination';
 import { RescheduleVisit, CancelVisit } from '../dto/field-management.dto';
@@ -38,7 +52,15 @@ export class FieldManagementService {
     private readonly commands: FieldCommandsService,
   ) {}
 
-  private async authorize(tx: Transaction, principal: Principal) {
+  private isFieldRole(principal: Principal): boolean {
+    return isFieldOperatorRole(principal.role);
+  }
+
+  private async authorize(
+    tx: Transaction,
+    principal: Principal,
+    allowFieldSelfRead = false,
+  ) {
     const session = await tx.session.findFirst({
       where: {
         tokenHash: principal.tokenHash,
@@ -57,6 +79,9 @@ export class FieldManagementService {
         OR: [
           { canManageFieldOperations: true },
           { user: { isPlatformOwner: true } },
+          ...(allowFieldSelfRead
+            ? [{ role: { in: ['commercial', 'merchandiser'] } }]
+            : []),
         ],
       },
     });
@@ -66,9 +91,10 @@ export class FieldManagementService {
   private async read<T>(
     principal: Principal,
     query: (tx: Transaction) => Promise<T>,
+    allowFieldSelfRead = false,
   ) {
     return this.prisma.readTransaction(async (tx) => {
-      await this.authorize(tx, principal);
+      await this.authorize(tx, principal, allowFieldSelfRead);
       return query(tx);
     });
   }
@@ -88,8 +114,10 @@ export class FieldManagementService {
 
   members(principal: Principal, filters: FieldFilters) {
     return this.read(principal, async (tx) => {
+      const isField = this.isFieldRole(principal);
       const where: Prisma.MembershipWhereInput = {
         companyId: principal.companyId, active: true,
+        ...(isField ? { id: principal.membershipId } : {}),
         role: filters.role ?? { in: ['commercial', 'merchandiser'] },
         ...(filters.search ? { user: { OR: [
           { email: { contains: filters.search, mode: 'insensitive' } },
@@ -113,10 +141,13 @@ export class FieldManagementService {
           role: member.role,
         }),
       ), total, filters);
-    });
+    }, true);
   }
 
   customers(principal: Principal, membershipId: string, filters: FieldFilters) {
+    if (this.isFieldRole(principal) && membershipId !== principal.membershipId) {
+      reject('field_management_forbidden');
+    }
     return this.read(principal, async (tx) => {
       await this.target(tx, principal, membershipId);
       const where: Prisma.CustomerBranchWhereInput = {
@@ -139,21 +170,39 @@ export class FieldManagementService {
         skip: (filters.page - 1) * filters.pageSize,
         take: filters.pageSize,
       });
+      const quotaLookup = await getBranchQuotaSnapshots(tx, {
+        companyId: principal.companyId,
+        membershipId,
+        branchIds: branches.map((b) => b.id),
+        referenceDate: filters.date,
+        timeZone: principal.timeZone,
+      });
       return pageResult(
-        branches.map((b) => ({
-          id: b.id,
-          name: b.customer.name,
-          branchName: b.name,
-          address: b.address,
-        })),
+        branches.map((b) => {
+          const snap = quotaLookup.getSnapshot(b.id);
+          return {
+            id: b.id,
+            name: b.customer.name,
+            branchName: b.name,
+            address: b.address,
+            visitCount: snap.used,
+            visitLimit: snap.limit,
+            visitLimitPeriod: snap.period,
+            visitLimitMode: snap.mode,
+            pendingRequestedLimit: snap.pendingRequestedLimit,
+          };
+        }),
         total,
         filters,
       );
-    });
+    }, true);
   }
 
   agenda(principal: Principal, filters: FieldFilters) {
     return this.read(principal, async (tx) => {
+      const scopedMembershipId = this.isFieldRole(principal)
+        ? principal.membershipId
+        : filters.membershipId;
       const conditions: Prisma.VisitWhereInput[] = [];
       if (filters.role) conditions.push({ OR: [
         { executionRole: filters.role },
@@ -178,7 +227,7 @@ export class FieldManagementService {
 
       const where: Prisma.VisitWhereInput = {
         companyId: principal.companyId,
-        ...(filters.membershipId ? { membershipId: filters.membershipId } : {}),
+        ...(scopedMembershipId ? { membershipId: scopedMembershipId } : {}),
         ...(scheduledAtFilter ? { scheduledAt: scheduledAtFilter } : {}),
         ...(filters.workdayDate ? { workday: { businessDate: databaseDate(filters.workdayDate) } } : {}),
         ...(filters.status ? { status: filters.status } : {}),
@@ -211,14 +260,17 @@ export class FieldManagementService {
         member_email: visit.membership.user.email,
         member_role: visit.executionRole ?? visit.plannedRole,
       })), total, filters);
-    });
+    }, true);
   }
 
   workdays(principal: Principal, filters: FieldFilters) {
     return this.read(principal, async (tx) => {
+      const scopedMembershipId = this.isFieldRole(principal)
+        ? principal.membershipId
+        : filters.membershipId;
       const where: Prisma.WorkdayWhereInput = {
         companyId: principal.companyId,
-        ...(filters.membershipId ? { membershipId: filters.membershipId } : {}),
+        ...(scopedMembershipId ? { membershipId: scopedMembershipId } : {}),
         ...(filters.role ? { role: filters.role } : {}),
         ...(filters.date
           ? { businessDate: databaseDate(filters.date) }
@@ -255,7 +307,11 @@ export class FieldManagementService {
   evidence(principal: Principal, id: string) {
     return this.read(principal, async (tx) => {
       const visit = await tx.visit.findFirst({
-        where: { id, companyId: principal.companyId },
+        where: {
+          id,
+          companyId: principal.companyId,
+          ...(this.isFieldRole(principal) ? { membershipId: principal.membershipId } : {}),
+        },
         include: { evidence: true },
       });
       if (!visit) reject('visit_not_found');
@@ -268,7 +324,7 @@ export class FieldManagementService {
         mimeType: evidence.mimeType,
         base64: isUrl ? str : content.toString('base64'),
       };
-    });
+    }, true);
   }
 
   schedule(principal: Principal, key: string, input: TeamSchedule) {
@@ -319,6 +375,17 @@ export class FieldManagementService {
           rejectField('workday_already_started', ['scheduledAt']);
         if (await tx.visit.findFirst({ where: { ...where, scheduledAt, status: { not: 'cancelled' } } }))
           rejectField('visit_slot_taken', ['scheduledAt']);
+        const quota = await getBranchQuotaSnapshots(tx, {
+          companyId: principal.companyId,
+          membershipId: input.membershipId,
+          branchIds: [branch.id],
+          referenceDate: businessDate(scheduledAt, principal.timeZone),
+          timeZone: principal.timeZone,
+        });
+        const snap = quota.getSnapshot(branch.id);
+        if (snap.limit !== null && snap.used + 1 > snap.limit) {
+          rejectField('visit_frequency_limit_reached', ['customerId']);
+        }
         return visitResponse(
           await tx.visit.create({
             data: {
@@ -334,6 +401,7 @@ export class FieldManagementService {
       {
         requiredPermission: 'manage_field_operations',
         targetMembershipId: input.membershipId,
+        allowSelfPlanning: true,
       },
     );
   }
@@ -352,8 +420,13 @@ export class FieldManagementService {
 
   private async visitOwner(principal: Principal, id: string) {
     const visit = await this.read(principal, (tx) => tx.visit.findFirst({
-      where: { id, companyId: principal.companyId }, select: { membershipId: true },
-    }));
+      where: {
+        id,
+        companyId: principal.companyId,
+        ...(this.isFieldRole(principal) ? { membershipId: principal.membershipId } : {}),
+      },
+      select: { membershipId: true },
+    }), true);
     if (!visit) reject('visit_not_found');
     return visit.membershipId;
   }
@@ -375,13 +448,52 @@ export class FieldManagementService {
         companyId: principal.companyId, membershipId, scheduledAt,
         id: { not: id }, status: { not: 'cancelled' },
       } })) rejectField('visit_slot_taken', ['scheduledAt']);
+      const targetDate = businessDate(scheduledAt, principal.timeZone);
+      const company = await tx.company.findUniqueOrThrow({
+        where: { id: principal.companyId },
+        select: { visitLimitPeriod: true, visitLimitDefault: true, visitLimitMode: true },
+      });
+      const memberRow = await tx.membership.findUniqueOrThrow({
+        where: { id: membershipId },
+        select: { visitLimitOverride: true },
+      });
+      const assignmentRow = await tx.customerAssignment.findUnique({
+        where: {
+          companyId_branchId_membershipId: {
+            companyId: principal.companyId,
+            branchId: visit.branchId,
+            membershipId,
+          },
+        },
+        select: { monthlyVisitLimit: true },
+      });
+      const policy = normalizeVisitPolicy(company);
+      const limit = resolveEffectiveLimit({
+        policy,
+        memberOverride: memberRow.visitLimitOverride,
+        assignmentLimit: assignmentRow?.monthlyVisitLimit ?? null,
+      });
+      if (limit !== null) {
+        const usageMap = await getMemberBranchUsageInPeriod(tx, {
+          companyId: principal.companyId,
+          membershipId,
+          branchIds: [visit.branchId],
+          referenceDate: targetDate,
+          timeZone: principal.timeZone,
+          period: policy.period,
+          excludeVisitId: visit.id,
+        });
+        if ((usageMap.get(visit.branchId) ?? 0) + 1 > limit) {
+          rejectField('visit_frequency_limit_reached', ['scheduledAt']);
+        }
+      }
       context.recordDetails({ previousScheduledAt: visit.scheduledAt.toISOString(),
         scheduledAt: scheduledAt.toISOString(), previousVersion: visit.version,
         version: visit.version + 1 });
       return visitResponse(await tx.visit.update({ where: { id },
         data: { scheduledAt, version: { increment: 1 } },
       }));
-    }, { requiredPermission: 'manage_field_operations', targetMembershipId: membershipId });
+    }, { requiredPermission: 'manage_field_operations', targetMembershipId: membershipId, allowSelfPlanning: true });
   }
 
   async cancel(principal: Principal, key: string, id: string, input: CancelVisit) {
@@ -400,7 +512,7 @@ export class FieldManagementService {
         status: 'cancelled', cancelledAt: new Date(), cancellationReason: input.reason ?? null,
         version: { increment: 1 },
       } }));
-    }, { requiredPermission: 'manage_field_operations', targetMembershipId: membershipId });
+    }, { requiredPermission: 'manage_field_operations', targetMembershipId: membershipId, allowSelfPlanning: true });
   }
 
   async syncWeeklyRoutes(
@@ -408,18 +520,15 @@ export class FieldManagementService {
     key: string,
     input: SyncWeeklyRoutesDto,
   ) {
-    // Reject repeating the same customer within the same calendar week payload.
-    const payloadByWeek = new Map<string, Set<string>>();
+    // Prevent repeating the same customer on the exact same calendar day.
     for (const day of input.days) {
-      const weekKey = businessWeekKey(day.date);
-      const seen = payloadByWeek.get(weekKey) ?? new Set<string>();
+      const seenDay = new Set<string>();
       for (const customerId of day.customerIds) {
-        if (seen.has(customerId)) {
-          rejectField('customer_already_scheduled_this_week', ['days']);
+        if (seenDay.has(customerId)) {
+          rejectField('visit_slot_taken', ['days']);
         }
-        seen.add(customerId);
+        seenDay.add(customerId);
       }
-      payloadByWeek.set(weekKey, seen);
     }
 
     return this.commands.execute(
@@ -429,11 +538,15 @@ export class FieldManagementService {
       input,
       async (tx, context) => {
         const member = await this.target(tx, principal, input.membershipId);
+        const company = await tx.company.findUniqueOrThrow({
+          where: { id: principal.companyId },
+          select: { visitLimitPeriod: true, visitLimitDefault: true, visitLimitMode: true },
+        });
+        const policy = normalizeVisitPolicy(company);
         const todayDate = businessDate(new Date(), principal.timeZone || 'America/Lima');
         const unlockedDays: Array<{ date: string; customerIds: string[]; nonPendingIds: Set<string> }> = [];
 
-        // Phase 1: clear replaceable pending visits on unlocked days before checking week uniqueness.
-        // Past days and days whose workday has already started (active or ended) are frozen and untouchable.
+        // Phase 1: clear replaceable pending visits on unlocked days before checking period limits.
         for (const day of input.days) {
           if (day.date < todayDate) {
             continue;
@@ -470,42 +583,58 @@ export class FieldManagementService {
           });
         }
 
-        // Phase 2: prevent scheduling customers already visited or scheduled elsewhere in the same week.
-        const insertingByWeek = new Map<string, { date: string; customerIds: string[] }>();
-        for (const day of unlockedDays) {
-          const toInsert = day.customerIds.filter((id) => !day.nonPendingIds.has(id));
-          if (toInsert.length === 0) continue;
-          const weekKey = businessWeekKey(day.date);
-          const entry = insertingByWeek.get(weekKey) ?? { date: day.date, customerIds: [] };
-          entry.customerIds.push(...toInsert);
-          insertingByWeek.set(weekKey, entry);
-        }
+        // Phase 2: validate dynamic period visit frequency limits (none / weekly / monthly).
+        if (policy.period !== 'none') {
+          const insertingByPeriod = new Map<string, { date: string; counts: Map<string, number> }>();
+          for (const day of unlockedDays) {
+            const toInsert = day.customerIds.filter((id) => !day.nonPendingIds.has(id));
+            if (toInsert.length === 0) continue;
+            const pKey = periodKeyForDate(day.date, policy.period);
+            const entry = insertingByPeriod.get(pKey) ?? { date: day.date, counts: new Map<string, number>() };
+            for (const cid of toInsert) {
+              entry.counts.set(cid, (entry.counts.get(cid) ?? 0) + 1);
+            }
+            insertingByPeriod.set(pKey, entry);
+          }
 
-        for (const { date, customerIds } of insertingByWeek.values()) {
-          const resolvedBranches = await tx.customerBranch.findMany({
-            where: {
-              companyId: principal.companyId,
-              OR: [
-                { id: { in: customerIds } },
-                { customerId: { in: customerIds }, isDefault: true },
-              ],
-            },
-            select: { id: true },
-          });
-          const branchIdsToCheck = Array.from(
-            new Set([...customerIds, ...resolvedBranches.map((b) => b.id)]),
-          );
-          const existingInWeek = await tx.visit.findFirst({
-            where: {
+          for (const { date, counts } of insertingByPeriod.values()) {
+            const rawIds = Array.from(counts.keys());
+            const resolvedBranches = await tx.customerBranch.findMany({
+              where: {
+                companyId: principal.companyId,
+                OR: [
+                  { id: { in: rawIds } },
+                  { customerId: { in: rawIds }, isDefault: true },
+                ],
+              },
+              select: { id: true, customerId: true },
+            });
+            const rawToBranch = new Map<string, string>();
+            for (const b of resolvedBranches) {
+              if (rawIds.includes(b.id)) rawToBranch.set(b.id, b.id);
+              if (rawIds.includes(b.customerId) && !rawToBranch.has(b.customerId)) {
+                rawToBranch.set(b.customerId, b.id);
+              }
+            }
+            const incomingPerBranch = new Map<string, number>();
+            for (const [rawId, count] of counts.entries()) {
+              const bid = rawToBranch.get(rawId) ?? rawId;
+              incomingPerBranch.set(bid, (incomingPerBranch.get(bid) ?? 0) + count);
+            }
+            const branchIds = Array.from(incomingPerBranch.keys());
+            const quotaLookup = await getBranchQuotaSnapshots(tx, {
               companyId: principal.companyId,
               membershipId: input.membershipId,
-              branchId: { in: branchIdsToCheck },
-              status: { not: 'cancelled' },
-              scheduledAt: businessWeekWindow(date, principal.timeZone),
-            },
-          });
-          if (existingInWeek) {
-            rejectField('customer_already_scheduled_this_week', ['days']);
+              branchIds,
+              referenceDate: date,
+              timeZone: principal.timeZone,
+            });
+            for (const [bid, incomingCount] of incomingPerBranch.entries()) {
+              const snap = quotaLookup.getSnapshot(bid);
+              if (snap.limit !== null && snap.used + incomingCount > snap.limit) {
+                rejectField('visit_frequency_limit_reached', ['days']);
+              }
+            }
           }
         }
 
@@ -536,6 +665,9 @@ export class FieldManagementService {
               },
             });
             if (!assignment) {
+              if (this.isFieldRole(principal)) {
+                rejectField('customer_not_assigned', ['days']);
+              }
               await tx.customerAssignment.create({
                 data: {
                   companyId: principal.companyId,
@@ -582,6 +714,7 @@ export class FieldManagementService {
       {
         requiredPermission: 'manage_field_operations',
         targetMembershipId: input.membershipId,
+        allowSelfPlanning: true,
       },
     );
   }
@@ -675,11 +808,103 @@ export class FieldManagementService {
     );
   }
 
+  listCloseReasons(principal: Principal) {
+    return this.read(principal, async (tx) => {
+      const reasons = await tx.closeReason.findMany({
+        where: { companyId: principal.companyId },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+      return reasons.map(pauseReasonResponse);
+    });
+  }
+
+  createCloseReason(
+    principal: Principal,
+    key: string,
+    input: CreatePauseReasonDto,
+  ) {
+    return this.commands.execute(
+      principal,
+      key,
+      'create_close_reason',
+      input,
+      async (tx, context) => {
+        const existing = await tx.closeReason.findFirst({
+          where: {
+            companyId: principal.companyId,
+            name: { equals: input.name, mode: 'insensitive' },
+          },
+          select: { id: true },
+        });
+        if (existing) rejectField('close_reason_exists', ['name']);
+
+        const created = await tx.closeReason.create({
+          data: {
+            companyId: principal.companyId,
+            name: input.name,
+          },
+        });
+        context.recordDetails({ name: created.name });
+        return pauseReasonResponse(created);
+      },
+      { requiredPermission: 'manage_field_operations' },
+    );
+  }
+
+  updateCloseReason(
+    principal: Principal,
+    key: string,
+    id: string,
+    input: UpdatePauseReasonDto,
+  ) {
+    return this.commands.execute(
+      principal,
+      key,
+      'update_close_reason',
+      [id, input],
+      async (tx, context) => {
+        const current = await tx.closeReason.findFirst({
+          where: { companyId: principal.companyId, id },
+        });
+        if (!current) reject('close_reason_not_found');
+
+        if (input.name !== undefined) {
+          const duplicate = await tx.closeReason.findFirst({
+            where: {
+              companyId: principal.companyId,
+              id: { not: id },
+              name: { equals: input.name, mode: 'insensitive' },
+            },
+            select: { id: true },
+          });
+          if (duplicate) rejectField('close_reason_exists', ['name']);
+        }
+
+        const updated = await tx.closeReason.update({
+          where: { id: current.id },
+          data: {
+            ...(input.name !== undefined ? { name: input.name } : {}),
+            ...(input.active !== undefined ? { active: input.active } : {}),
+          },
+        });
+        context.recordDetails({
+          ...(input.name !== undefined ? { name: updated.name } : {}),
+          ...(input.active !== undefined ? { active: updated.active } : {}),
+        });
+        return pauseReasonResponse(updated);
+      },
+      { requiredPermission: 'manage_field_operations' },
+    );
+  }
+
   workdayPauses(principal: Principal, filters: FieldFilters) {
     return this.read(principal, async (tx) => {
+      const scopedMembershipId = this.isFieldRole(principal)
+        ? principal.membershipId
+        : filters.membershipId;
       const where: Prisma.WorkdayPauseWhereInput = {
         companyId: principal.companyId,
-        ...(filters.membershipId ? { membershipId: filters.membershipId } : {}),
+        ...(scopedMembershipId ? { membershipId: scopedMembershipId } : {}),
         ...(filters.date
           ? { workday: { businessDate: databaseDate(filters.date) } }
           : filters.dateFrom || filters.dateTo
@@ -708,6 +933,481 @@ export class FieldManagementService {
         total,
         filters,
       );
+    }, true);
+  }
+
+  async createQuotaRequest(principal: Principal, input: CreateQuotaRequestDto) {
+    if (!this.isFieldRole(principal)) {
+      reject('field_role_required');
+    }
+    return this.prisma.transaction(async (tx) => {
+      await this.authorize(tx, principal, true);
+      const uniqueBranchIds = Array.from(new Set(input.branchIds));
+      const assignments = await tx.customerAssignment.findMany({
+        where: {
+          companyId: principal.companyId,
+          membershipId: principal.membershipId,
+          branchId: { in: uniqueBranchIds },
+        },
+        include: {
+          branch: {
+            select: { id: true, customerId: true, name: true, district: true, customer: { select: { name: true } } },
+          },
+        },
+      });
+      if (assignments.length === 0) {
+        reject('customer_not_assigned');
+      }
+
+      const quotaLookup = await getBranchQuotaSnapshots(tx, {
+        companyId: principal.companyId,
+        membershipId: principal.membershipId,
+        branchIds: assignments.map((a) => a.branchId),
+        timeZone: principal.timeZone,
+      });
+
+      for (const a of assignments) {
+        const snap = quotaLookup.getSnapshot(a.branchId);
+        if (snap.limit === null || input.requestedLimit <= snap.limit) {
+          reject('quota_request_limit_not_higher');
+        }
+      }
+
+      const existingPending = await tx.visitQuotaRequestItem.findFirst({
+        where: {
+          companyId: principal.companyId,
+          membershipId: principal.membershipId,
+          branchId: { in: assignments.map((a) => a.branchId) },
+          status: 'pending',
+        },
+        select: { id: true },
+      });
+      if (existingPending) {
+        reject('quota_request_pending_exists');
+      }
+
+      try {
+        const created = await tx.visitQuotaRequest.create({
+          data: {
+            companyId: principal.companyId,
+            membershipId: principal.membershipId,
+            requestedLimit: input.requestedLimit,
+            reason: input.reason,
+            status: 'pending',
+            items: {
+              create: assignments.map((a) => {
+                const snap = quotaLookup.getSnapshot(a.branchId);
+                return {
+                  companyId: principal.companyId,
+                  membershipId: principal.membershipId,
+                  customerId: a.customerId,
+                  branchId: a.branchId,
+                  previousLimit: snap.limit ?? 1,
+                  status: 'pending',
+                };
+              }),
+            },
+          },
+          include: {
+            requester: { include: { user: { select: { displayName: true, email: true } } } },
+            items: {
+              include: {
+                reviewer: { include: { user: { select: { displayName: true, email: true } } } },
+                branch: { select: { name: true, district: true, customer: { select: { name: true } } } },
+              },
+            },
+          },
+        });
+
+        return this.serializeQuotaRequest(created);
+      } catch (err) {
+        if (
+          err instanceof Prisma.PrismaClientKnownRequestError &&
+          err.code === 'P2002'
+        ) {
+          reject('quota_request_pending_exists');
+        }
+        throw err;
+      }
+    });
+  }
+
+  listQuotaRequestItems(principal: Principal, query: QuotaRequestQueryDto) {
+    return this.read(principal, async (tx) => {
+      const isField = this.isFieldRole(principal);
+      const where: Prisma.VisitQuotaRequestItemWhereInput = {
+        companyId: principal.companyId,
+        ...(isField ? { membershipId: principal.membershipId } : {}),
+        ...(query.status ? { status: query.status } : {}),
+      };
+      const total = await tx.visitQuotaRequestItem.count({ where });
+      const rows = await tx.visitQuotaRequestItem.findMany({
+        where,
+        include: {
+          request: {
+            include: {
+              requester: { include: { user: { select: { displayName: true, email: true } } } },
+            },
+          },
+          reviewer: { include: { user: { select: { displayName: true, email: true } } } },
+          branch: { select: { name: true, district: true, customer: { select: { name: true } } } },
+        },
+        orderBy: [{ request: { createdAt: 'desc' } }, { id: 'desc' }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+      });
+      return pageResult(rows.map((r) => this.serializeQuotaRequestItemRow(r)), total, query);
+    }, true);
+  }
+
+  listQuotaRequests(principal: Principal, query: QuotaRequestQueryDto) {
+    return this.read(principal, async (tx) => {
+      const isField = this.isFieldRole(principal);
+      const where: Prisma.VisitQuotaRequestWhereInput = {
+        companyId: principal.companyId,
+        ...(isField ? { membershipId: principal.membershipId } : {}),
+        ...(query.status ? { status: query.status } : {}),
+      };
+      const total = await tx.visitQuotaRequest.count({ where });
+      const rows = await tx.visitQuotaRequest.findMany({
+        where,
+        include: {
+          requester: { include: { user: { select: { displayName: true, email: true } } } },
+          items: {
+            include: {
+              reviewer: { include: { user: { select: { displayName: true, email: true } } } },
+              branch: { select: { name: true, district: true, customer: { select: { name: true } } } },
+            },
+          },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+      });
+      return pageResult(rows.map((r) => this.serializeQuotaRequest(r)), total, query);
+    }, true);
+  }
+
+  async reviewQuotaRequestItem(
+    principal: Principal,
+    itemId: string,
+    input: ReviewQuotaRequestItemDto,
+  ) {
+    return this.prisma.transaction(async (tx) => {
+      await this.authorize(tx, principal, false);
+      const item = await tx.visitQuotaRequestItem.findFirst({
+        where: { id: itemId, companyId: principal.companyId },
+        include: { request: true },
+      });
+      if (!item) reject('quota_request_item_not_found');
+      if (item.status !== 'pending') reject('quota_request_item_already_reviewed');
+
+      const now = new Date();
+      const notes = input.reviewNotes?.trim() || null;
+
+      if (input.decision === 'approve') {
+        const quotaLookup = await getBranchQuotaSnapshots(tx, {
+          companyId: principal.companyId,
+          membershipId: item.membershipId,
+          branchIds: [item.branchId],
+          timeZone: principal.timeZone,
+        });
+        const currentLimit = quotaLookup.getSnapshot(item.branchId).limit;
+        if (currentLimit !== item.previousLimit) {
+          reject('quota_request_limit_changed');
+        }
+
+        await tx.customerAssignment.updateMany({
+          where: {
+            companyId: principal.companyId,
+            branchId: item.branchId,
+            membershipId: item.membershipId,
+          },
+          data: { monthlyVisitLimit: item.request.requestedLimit },
+        });
+      }
+
+      const updatedItem = await tx.visitQuotaRequestItem.update({
+        where: { id: item.id },
+        data: {
+          status: input.decision === 'approve' ? 'approved' : 'rejected',
+          approvedLimit:
+            input.decision === 'approve' ? item.request.requestedLimit : null,
+          reviewedByMembershipId: principal.membershipId,
+          reviewedAt: now,
+          reviewNotes: notes,
+        },
+        include: {
+          request: {
+            include: {
+              requester: { include: { user: { select: { displayName: true, email: true } } } },
+            },
+          },
+          reviewer: { include: { user: { select: { displayName: true, email: true } } } },
+          branch: { select: { name: true, district: true, customer: { select: { name: true } } } },
+        },
+      });
+
+      const siblingStatuses = await tx.visitQuotaRequestItem.findMany({
+        where: { requestId: item.requestId },
+        select: { status: true },
+      });
+      const hasPending = siblingStatuses.some((s) => s.status === 'pending');
+      if (!hasPending) {
+        const anyApproved = siblingStatuses.some((s) => s.status === 'approved');
+        await tx.visitQuotaRequest.update({
+          where: { id: item.requestId },
+          data: {
+            status: anyApproved ? 'approved' : 'rejected',
+            reviewedByMembershipId: principal.membershipId,
+            reviewedAt: now,
+            reviewNotes: notes,
+          },
+        });
+      }
+
+      await tx.auditEntry.create({
+        data: {
+          companyId: principal.companyId,
+          membershipId: principal.membershipId,
+          action:
+            input.decision === 'approve'
+              ? 'visit_quota_request_approved'
+              : 'visit_quota_request_rejected',
+          subjectId: item.id,
+          details: {
+            requestId: item.requestId,
+            branchId: item.branchId,
+            requesterMembershipId: item.membershipId,
+            requestedLimit: item.request.requestedLimit,
+          },
+        },
+      });
+
+      return this.serializeQuotaRequestItemRow(updatedItem);
+    });
+  }
+
+  async reviewQuotaRequest(
+    principal: Principal,
+    requestId: string,
+    input: ReviewQuotaRequestDto,
+  ) {
+    return this.prisma.transaction(async (tx) => {
+      await this.authorize(tx, principal, false);
+      const req = await tx.visitQuotaRequest.findFirst({
+        where: { id: requestId, companyId: principal.companyId },
+        include: { items: true },
+      });
+      if (!req) reject('quota_request_not_found');
+      if (req.status !== 'pending') reject('quota_request_already_reviewed');
+
+      const now = new Date();
+      const notes = input.reviewNotes?.trim() || null;
+      if (input.decision === 'reject') {
+        await tx.visitQuotaRequestItem.updateMany({
+          where: { requestId: req.id, status: 'pending' },
+          data: {
+            status: 'rejected',
+            reviewedByMembershipId: principal.membershipId,
+            reviewedAt: now,
+            reviewNotes: notes,
+          },
+        });
+      } else {
+        const pendingItems = req.items.filter((i) => i.status === 'pending');
+        const approvedSet = new Set(
+          input.approvedBranchIds && input.approvedBranchIds.length > 0
+            ? input.approvedBranchIds
+            : pendingItems.map((i) => i.branchId),
+        );
+        const quotaLookup = await getBranchQuotaSnapshots(tx, {
+          companyId: principal.companyId,
+          membershipId: req.membershipId,
+          branchIds: pendingItems
+            .filter((i) => approvedSet.has(i.branchId))
+            .map((i) => i.branchId),
+          timeZone: principal.timeZone,
+        });
+        for (const item of pendingItems) {
+          const isApproved = approvedSet.has(item.branchId);
+          if (isApproved) {
+            const currentLimit = quotaLookup.getSnapshot(item.branchId).limit;
+            if (currentLimit !== item.previousLimit) {
+              reject('quota_request_limit_changed');
+            }
+          }
+          await tx.visitQuotaRequestItem.update({
+            where: { id: item.id },
+            data: {
+              status: isApproved ? 'approved' : 'rejected',
+              approvedLimit: isApproved ? req.requestedLimit : null,
+              reviewedByMembershipId: principal.membershipId,
+              reviewedAt: now,
+              reviewNotes: notes,
+            },
+          });
+          if (isApproved) {
+            await tx.customerAssignment.updateMany({
+              where: {
+                companyId: principal.companyId,
+                branchId: item.branchId,
+                membershipId: req.membershipId,
+              },
+              data: { monthlyVisitLimit: req.requestedLimit },
+            });
+          }
+        }
+      }
+
+      const finalStatus =
+        input.decision === 'reject'
+          ? 'rejected'
+          : input.approvedBranchIds && input.approvedBranchIds.length === 0
+            ? 'rejected'
+            : 'approved';
+
+      const updated = await tx.visitQuotaRequest.update({
+        where: { id: req.id },
+        data: {
+          status: finalStatus,
+          reviewedByMembershipId: principal.membershipId,
+          reviewedAt: now,
+          reviewNotes: notes,
+        },
+        include: {
+          requester: { include: { user: { select: { displayName: true, email: true } } } },
+          items: {
+            include: {
+              reviewer: { include: { user: { select: { displayName: true, email: true } } } },
+              branch: { select: { name: true, district: true, customer: { select: { name: true } } } },
+            },
+          },
+        },
+      });
+
+      await tx.auditEntry.create({
+        data: {
+          companyId: principal.companyId,
+          membershipId: principal.membershipId,
+          action:
+            finalStatus === 'approved'
+              ? 'visit_quota_request_approved'
+              : 'visit_quota_request_rejected',
+          subjectId: req.id,
+          details: {
+            requesterMembershipId: req.membershipId,
+            requestedLimit: req.requestedLimit,
+          },
+        },
+      });
+
+      return this.serializeQuotaRequest(updated);
+    });
+  }
+
+  private serializeQuotaRequestItemRow(item: {
+    id: string;
+    requestId: string;
+    membershipId: string;
+    customerId: string;
+    branchId: string;
+    previousLimit: number;
+    approvedLimit: number | null;
+    status: string;
+    reviewedAt: Date | null;
+    reviewNotes: string | null;
+    reviewer: { user: { displayName: string | null; email: string } } | null;
+    request: {
+      requestedLimit: number;
+      reason: string;
+      createdAt: Date;
+      requester: { role: string; user: { displayName: string | null; email: string } };
+    };
+    branch: { name: string; district: string | null; customer: { name: string } };
+  }) {
+    return quotaRequestItemRowSchema.parse({
+      id: item.id,
+      requestId: item.requestId,
+      membershipId: item.membershipId,
+      requesterName:
+        item.request.requester.user.displayName?.trim() ||
+        item.request.requester.user.email,
+      requesterEmail: item.request.requester.user.email,
+      requesterRole: item.request.requester.role,
+      customerId: item.customerId,
+      branchId: item.branchId,
+      customerName: item.branch.customer.name,
+      branchName: item.branch.name,
+      district: item.branch.district,
+      previousLimit: item.previousLimit,
+      requestedLimit: item.request.requestedLimit,
+      approvedLimit: item.approvedLimit,
+      reason: item.request.reason,
+      status: item.status,
+      createdAt: item.request.createdAt.toISOString(),
+      reviewedAt: item.reviewedAt?.toISOString() ?? null,
+      reviewedByName: item.reviewer
+        ? item.reviewer.user.displayName?.trim() || item.reviewer.user.email
+        : null,
+      reviewedByEmail: item.reviewer?.user.email ?? null,
+      reviewNotes: item.reviewNotes,
+    });
+  }
+
+  private serializeQuotaRequest(row: {
+    id: string;
+    membershipId: string;
+    requestedLimit: number;
+    reason: string;
+    status: string;
+    reviewedAt: Date | null;
+    reviewNotes: string | null;
+    createdAt: Date;
+    requester: { role: string; user: { displayName: string | null; email: string } };
+    items: Array<{
+      id: string;
+      customerId: string;
+      branchId: string;
+      previousLimit: number;
+      approvedLimit: number | null;
+      status: string;
+      reviewedAt: Date | null;
+      reviewNotes: string | null;
+      reviewer: { user: { displayName: string | null; email: string } } | null;
+      branch: { name: string; district: string | null; customer: { name: string } };
+    }>;
+  }) {
+    return quotaRequestResponseSchema.parse({
+      id: row.id,
+      membershipId: row.membershipId,
+      requesterName:
+        row.requester.user.displayName?.trim() || row.requester.user.email,
+      requesterEmail: row.requester.user.email,
+      requesterRole: row.requester.role,
+      requestedLimit: row.requestedLimit,
+      reason: row.reason,
+      status: row.status,
+      reviewedAt: row.reviewedAt?.toISOString() ?? null,
+      reviewNotes: row.reviewNotes,
+      createdAt: row.createdAt.toISOString(),
+      items: row.items.map((item) => ({
+        id: item.id,
+        customerId: item.customerId,
+        branchId: item.branchId,
+        customerName: item.branch.customer.name,
+        branchName: item.branch.name,
+        district: item.branch.district,
+        previousLimit: item.previousLimit,
+        approvedLimit: item.approvedLimit,
+        status: item.status,
+        reviewedAt: item.reviewedAt?.toISOString() ?? null,
+        reviewedByName: item.reviewer
+          ? item.reviewer.user.displayName?.trim() || item.reviewer.user.email
+          : null,
+        reviewedByEmail: item.reviewer?.user.email ?? null,
+        reviewNotes: item.reviewNotes,
+      })),
     });
   }
 }

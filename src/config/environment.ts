@@ -8,7 +8,7 @@ export const DEFAULT_SESSION_TTL_HOURS = 168;
 const policySchema = z.object({
   SESSION_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(DEFAULT_SESSION_TTL_HOURS),
   LOGIN_MAX_FAILURES: z.coerce.number().int().min(3).max(20).default(5),
-  LOGIN_LOCK_MINUTES: z.coerce.number().int().min(1).max(60).default(15),
+  LOGIN_LOCK_MINUTES: z.coerce.number().int().min(1).max(1440).default(60),
   DB_POOL_SIZE: z.coerce.number().int().min(1).max(50).default(10),
   DB_STATEMENT_TIMEOUT_MS: z.coerce
     .number()

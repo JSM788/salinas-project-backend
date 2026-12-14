@@ -83,6 +83,11 @@ export const brangoOrderWebhookSchema = z
     externalEventId: z.string().trim().min(1).max(120).optional(),
     originCode: brangoOriginCodeSchema.optional(),
     status: orderDeliveryStatusSchema.optional(),
+    commercialDni: z
+      .string()
+      .trim()
+      .regex(/^\d{8}$/)
+      .optional(),
     commercialPhone: z.string().trim().min(4).max(40),
     commercialName: z.string().trim().max(150).optional(),
     customerName: z.string().trim().min(1).max(200),

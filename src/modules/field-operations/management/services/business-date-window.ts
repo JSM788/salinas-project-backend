@@ -41,3 +41,22 @@ export function businessWeekWindow(date: string, timeZone: string) {
     lt: businessDateWindow(sunday.toISOString().slice(0, 10), timeZone).lt,
   };
 }
+
+/** Calendar month key ("YYYY-MM") for a calendar date ("YYYY-MM-DD"). */
+export function businessMonthKey(date: string): string {
+  return date.slice(0, 7);
+}
+
+/** Half-open UTC range covering day 1 00:00 through last day 23:59:59.999 in timeZone. */
+export function businessMonthWindow(date: string, timeZone: string) {
+  const [yearStr, monthStr] = date.split('-');
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const firstDay = `${yearStr}-${monthStr}-01`;
+  const lastDayDate = new Date(Date.UTC(year, month, 0));
+  const lastDay = lastDayDate.toISOString().slice(0, 10);
+  return {
+    gte: businessDateWindow(firstDay, timeZone).gte,
+    lt: businessDateWindow(lastDay, timeZone).lt,
+  };
+}

@@ -95,6 +95,11 @@ export const customerResponseSchema = z.object({
     })
     .nullable()
     .optional(),
+  visitCount: z.number().int().nonnegative().optional(),
+  visitLimit: z.number().int().min(1).nullable().optional(),
+  visitLimitPeriod: z.enum(['none', 'weekly', 'monthly']).optional(),
+  visitLimitMode: z.enum(['block', 'approval']).optional(),
+  pendingRequestedLimit: z.number().int().min(1).nullable().optional(),
 });
 
 export const assigneeResponseSchema = z.object({
@@ -120,8 +125,17 @@ export const managedCustomerResponseSchema = customerResponseSchema.extend({
       displayName: z.string().nullable().optional(),
       email: z.email(),
       role: z.enum(['commercial', 'merchandiser']),
+      monthlyVisitLimit: z.number().int().min(1).nullable().optional(),
+      visitCount: z.number().int().nonnegative().optional(),
+      visitLimit: z.number().int().min(1).nullable().optional(),
+      visitLimitPeriod: z.enum(['none', 'weekly', 'monthly']).optional(),
     }),
   ),
+  visitCount: z.number().int().nonnegative().optional(),
+  visitLimit: z.number().int().min(1).nullable().optional(),
+  visitLimitPeriod: z.enum(['none', 'weekly', 'monthly']).optional(),
+  visitLimitMode: z.enum(['block', 'approval']).optional(),
+  pendingRequestedLimit: z.number().int().min(1).nullable().optional(),
 });
 
 export const customerLookupResponseSchema = z

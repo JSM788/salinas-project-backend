@@ -418,6 +418,16 @@ export class WorkdaysService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  async listCloseReasons(principal: Principal) {
+    return this.prisma.readTransaction(async (tx) => {
+      const reasons = await tx.closeReason.findMany({
+        where: { companyId: principal.companyId, active: true },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+      return reasons.map(pauseReasonResponse);
+    });
+  }
+
   async currentPause(principal: Principal) {
     return this.prisma.readTransaction(async (tx) => {
       const day = await tx.workday.findFirst({

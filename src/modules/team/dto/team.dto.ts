@@ -4,6 +4,7 @@ import { z } from 'zod';
 export const teamQuerySchema = memberListQuerySchema;
 export const teamProfileSchema = memberInputSchema.omit({ role: true }).extend({
   email: z.email().max(254).transform(value => value.toLowerCase()),
+  visitLimitOverride: z.number().int().min(1).max(31).nullable().optional(),
 }).strict();
 export type TeamProfileInput = z.infer<typeof teamProfileSchema>;
 
@@ -33,6 +34,9 @@ export const companySettingsSchema = z.object({
   digitalDisconnectionHour: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/).optional(),
   autoCloseRemainingVisits: z.boolean().optional(),
   antiMockGpsRequired: z.boolean().optional(),
+  visitLimitPeriod: z.enum(['none', 'weekly', 'monthly']).optional(),
+  visitLimitDefault: z.number().int().min(1).max(31).optional(),
+  visitLimitMode: z.enum(['block', 'approval']).optional(),
 }).strict();
 export type CompanySettingsInput = z.infer<typeof companySettingsSchema>;
 
@@ -46,6 +50,9 @@ export const companySettingsResponseSchema = z.object({
   digitalDisconnectionHour: z.string().optional(),
   autoCloseRemainingVisits: z.boolean().optional(),
   antiMockGpsRequired: z.boolean().optional(),
+  visitLimitPeriod: z.enum(['none', 'weekly', 'monthly']).optional(),
+  visitLimitDefault: z.number().int().min(1).max(31).optional(),
+  visitLimitMode: z.enum(['block', 'approval']).optional(),
 });
 export type CompanySettingsResponse = z.infer<typeof companySettingsResponseSchema>;
 

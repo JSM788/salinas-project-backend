@@ -8,6 +8,14 @@ import { LoginDto } from '../dto/login.dto';
 import { recordAccessEvent } from './access-events';
 import { canAccessWebRole } from '../../../common/web-access-policy';
 
+function formatLockDuration(minutes: number): string {
+  if (minutes >= 60) {
+    const hours = Math.ceil(minutes / 60);
+    return `${hours} ${hours === 1 ? 'hora' : 'horas'}`;
+  }
+  return `${minutes} min`;
+}
+
 @Injectable()
 export class AuthService {
   private readonly policy = loadPolicy();
@@ -32,11 +40,33 @@ export class AuthService {
     if (user.blockedUntil && user.blockedUntil > new Date()) {
       // Attempts during an active lock must not feed the counter or extend the lock (third-party lockout DoS).
       await this.prisma.accessEvent.create({ data: { userId: user.id, event: 'login_failed', outcome: 'invalid_credentials' } });
-      reject('invalid_credentials');
+      const minutesRemaining = Math.max(
+        1,
+        Math.ceil((user.blockedUntil.getTime() - Date.now()) / 60000),
+      );
+      reject(
+        'account_locked',
+        undefined,
+        `Cuenta bloqueada por demasiados intentos fallidos. Intenta nuevamente en ${formatLockDuration(minutesRemaining)}.`,
+      );
     }
     if (!valid) {
-      await this.recordFailedLogin(user.id);
-      reject('invalid_credentials');
+      const { failures } = await this.recordFailedLogin(user.id);
+      if (failures >= this.policy.LOGIN_MAX_FAILURES) {
+        reject(
+          'account_locked',
+          undefined,
+          `Cuenta bloqueada por ${this.policy.LOGIN_MAX_FAILURES} intentos fallidos. Intenta nuevamente en ${formatLockDuration(this.policy.LOGIN_LOCK_MINUTES)}.`,
+        );
+      }
+      const remaining = Math.max(1, this.policy.LOGIN_MAX_FAILURES - failures);
+      reject(
+        'invalid_credentials',
+        undefined,
+        `Correo o contraseña incorrectos. Te ${
+          remaining === 1 ? 'queda 1 intento' : `quedan ${remaining} intentos`
+        } antes del bloqueo temporal.`,
+      );
     }
     const token = this.credentials.generateToken();
     const expiresAt = new Date(
@@ -86,8 +116,8 @@ export class AuthService {
     return { token, expiresAt: expiresAt.toISOString() };
   }
 
-  private async recordFailedLogin(userId: string): Promise<void> {
-    await this.prisma.transaction(async (tx) => {
+  private async recordFailedLogin(userId: string): Promise<{ failures: number }> {
+    return this.prisma.transaction(async (tx) => {
       const current = await tx.user.findUniqueOrThrow({ where: { id: userId } });
       // An expired lock starts a fresh count instead of carrying the old failures over.
       const lockExpired = current.blockedUntil !== null && current.blockedUntil <= new Date();
@@ -102,6 +132,7 @@ export class AuthService {
           data: { blockedUntil: new Date(Date.now() + this.policy.LOGIN_LOCK_MINUTES * 60000) },
         });
       }
+      return { failures: failed.failures };
     });
   }
 

@@ -41,6 +41,18 @@ import {
   syncWeeklyRoutesSchema,
   syncWeeklyRoutesResponseSchema,
   SyncWeeklyRoutesDto,
+  createQuotaRequestSchema,
+  CreateQuotaRequestDto,
+  quotaRequestQuerySchema,
+  QuotaRequestQueryDto,
+  reviewQuotaRequestSchema,
+  ReviewQuotaRequestDto,
+  reviewQuotaRequestItemSchema,
+  ReviewQuotaRequestItemDto,
+  quotaRequestResponseSchema,
+  quotaRequestItemRowSchema,
+  quotaRequestsPageSchema,
+  quotaRequestItemsPageSchema,
 } from '../dto/field-management.dto';
 import { FieldManagementService } from '../services/field-management.service';
 
@@ -204,6 +216,48 @@ export class FieldManagementController {
 
   @Endpoint({
     method: 'get',
+    path: 'close-reasons',
+    output: z.array(pauseReasonResponseSchema),
+  })
+  listCloseReasons(@CurrentPrincipal() principal: Principal) {
+    return this.management.listCloseReasons(principal);
+  }
+
+  @Endpoint({
+    method: 'post',
+    path: 'close-reasons',
+    input: createPauseReasonSchema,
+    output: pauseReasonResponseSchema,
+    operationKey: true,
+  })
+  createCloseReason(
+    @CurrentPrincipal() principal: Principal,
+    @OperationKey() key: string,
+    @Body(new ZodValidationPipe(createPauseReasonSchema))
+    input: CreatePauseReasonDto,
+  ) {
+    return this.management.createCloseReason(principal, key, input);
+  }
+
+  @Endpoint({
+    method: 'post',
+    path: 'close-reasons/:id',
+    input: updatePauseReasonSchema,
+    output: pauseReasonResponseSchema,
+    operationKey: true,
+  })
+  updateCloseReason(
+    @CurrentPrincipal() principal: Principal,
+    @OperationKey() key: string,
+    @Param('id', new ZodValidationPipe(idSchema)) id: string,
+    @Body(new ZodValidationPipe(updatePauseReasonSchema))
+    input: UpdatePauseReasonDto,
+  ) {
+    return this.management.updateCloseReason(principal, key, id, input);
+  }
+
+  @Endpoint({
+    method: 'get',
     path: 'workday-pauses',
     query: fieldFiltersSchema,
     output: pageResultSchema(workdayPauseResponseSchema),
@@ -213,5 +267,77 @@ export class FieldManagementController {
     @Query(new ZodValidationPipe(fieldFiltersSchema)) filters: FieldFilters,
   ) {
     return this.management.workdayPauses(principal, filters);
+  }
+
+  @Endpoint({
+    method: 'get',
+    path: 'quota-requests',
+    query: quotaRequestQuerySchema,
+    output: quotaRequestsPageSchema,
+  })
+  listQuotaRequests(
+    @CurrentPrincipal() principal: Principal,
+    @Query(new ZodValidationPipe(quotaRequestQuerySchema))
+    query: QuotaRequestQueryDto,
+  ) {
+    return this.management.listQuotaRequests(principal, query);
+  }
+
+  @Endpoint({
+    method: 'post',
+    path: 'quota-requests',
+    input: createQuotaRequestSchema,
+    output: quotaRequestResponseSchema,
+  })
+  createQuotaRequest(
+    @CurrentPrincipal() principal: Principal,
+    @Body(new ZodValidationPipe(createQuotaRequestSchema))
+    input: CreateQuotaRequestDto,
+  ) {
+    return this.management.createQuotaRequest(principal, input);
+  }
+
+  @Endpoint({
+    method: 'get',
+    path: 'quota-requests/items',
+    query: quotaRequestQuerySchema,
+    output: quotaRequestItemsPageSchema,
+  })
+  listQuotaRequestItems(
+    @CurrentPrincipal() principal: Principal,
+    @Query(new ZodValidationPipe(quotaRequestQuerySchema))
+    query: QuotaRequestQueryDto,
+  ) {
+    return this.management.listQuotaRequestItems(principal, query);
+  }
+
+  @Endpoint({
+    method: 'post',
+    path: 'quota-requests/items/:itemId/review',
+    input: reviewQuotaRequestItemSchema,
+    output: quotaRequestItemRowSchema,
+  })
+  reviewQuotaRequestItem(
+    @CurrentPrincipal() principal: Principal,
+    @Param('itemId', new ZodValidationPipe(idSchema)) itemId: string,
+    @Body(new ZodValidationPipe(reviewQuotaRequestItemSchema))
+    input: ReviewQuotaRequestItemDto,
+  ) {
+    return this.management.reviewQuotaRequestItem(principal, itemId, input);
+  }
+
+  @Endpoint({
+    method: 'post',
+    path: 'quota-requests/:id/review',
+    input: reviewQuotaRequestSchema,
+    output: quotaRequestResponseSchema,
+  })
+  reviewQuotaRequest(
+    @CurrentPrincipal() principal: Principal,
+    @Param('id', new ZodValidationPipe(idSchema)) id: string,
+    @Body(new ZodValidationPipe(reviewQuotaRequestSchema))
+    input: ReviewQuotaRequestDto,
+  ) {
+    return this.management.reviewQuotaRequest(principal, id, input);
   }
 }

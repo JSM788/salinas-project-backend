@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { PrismaService, Transaction } from '../../../database/prisma.service';
 import { Prisma } from '../../../generated/prisma/client';
 import { reject } from '../../../common/errors/application-error';
+import { isFieldOperatorRole } from '../../../common/web-access-policy';
 import { Principal, Permission } from '../../../common/types/principal';
 
 type FieldAction =
@@ -17,6 +18,8 @@ type FieldAction =
   | 'close_visit'
   | 'create_pause_reason'
   | 'update_pause_reason'
+  | 'create_close_reason'
+  | 'update_close_reason'
   | 'start_pause'
   | 'end_pause';
 
@@ -33,6 +36,7 @@ export class FieldCommandsService {
     options: {
       requiredPermission?: Permission;
       targetMembershipId?: string;
+      allowSelfPlanning?: boolean;
     } = {},
   ): Promise<T> {
     const fingerprint = createHash('sha256')
@@ -54,13 +58,18 @@ export class FieldCommandsService {
         },
       });
       if (!session) reject('authentication_required');
+      const isSelfFieldPlanner =
+        Boolean(options.allowSelfPlanning) &&
+        options.targetMembershipId === principal.membershipId &&
+        isFieldOperatorRole(session.membership.role);
       if (
-        (options.requiredPermission === 'manage_field_operations' &&
+        !isSelfFieldPlanner &&
+        ((options.requiredPermission === 'manage_field_operations' &&
           !session.membership.canManageFieldOperations &&
           !session.membership.user.isPlatformOwner) ||
-        (options.requiredPermission === 'manage_customers' &&
-          !session.membership.canManageCustomers &&
-          !session.membership.user.isPlatformOwner)
+          (options.requiredPermission === 'manage_customers' &&
+            !session.membership.canManageCustomers &&
+            !session.membership.user.isPlatformOwner))
       )
         reject('field_management_forbidden');
       if (!options.requiredPermission && session.membership.role === 'manager')
@@ -94,7 +103,8 @@ export class FieldCommandsService {
             id,
             active: true,
             ...(actor &&
-            options.requiredPermission === 'manage_field_operations'
+            options.requiredPermission === 'manage_field_operations' &&
+            !isSelfFieldPlanner
               ? {
                   OR: [
                     { canManageFieldOperations: true },

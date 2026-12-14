@@ -4,6 +4,10 @@ import { PrismaService, Transaction } from '../../../database/prisma.service';
 import { Prisma } from '../../../generated/prisma/client';
 import { Principal } from '../../../common/types/principal';
 import { reject } from '../../../common/errors/application-error';
+import {
+  isCompanyManagerRole,
+  isFieldOperatorRole,
+} from '../../../common/web-access-policy';
 import { WebhookAuthService } from './webhook-auth.service';
 import {
   BrangoOrderWebhookInput,
@@ -65,12 +69,34 @@ export class OrdersService {
 
     return this.prisma.transaction(async (tx) => {
       let matchedMembership = null;
+      const trimmedDni = input.commercialDni?.trim();
+      if (trimmedDni) {
+        const byDni = await tx.membership.findMany({
+          where: {
+            companyId,
+            active: true,
+            user: { dni: trimmedDni },
+          },
+          select: {
+            id: true,
+            role: true,
+            user: { select: { displayName: true, email: true, phone: true } },
+          },
+        });
+        if (byDni.length > 0) {
+          matchedMembership =
+            byDni.find((c) => c.role === 'commercial') ??
+            byDni.find((c) => c.role === 'merchandiser') ??
+            byDni[0];
+        }
+      }
+
       const rawPhone = input.commercialPhone?.trim() || '';
       const digitsOnly = rawPhone.replace(/\D/g, '');
       const nationalNumber =
         digitsOnly.length >= 9 ? digitsOnly.slice(-9) : digitsOnly;
 
-      if (nationalNumber) {
+      if (!matchedMembership && nationalNumber) {
         const candidates = await tx.membership.findMany({
           where: {
             companyId,
@@ -261,12 +287,24 @@ export class OrdersService {
     });
   }
 
+  private assertOrderReadAccess(principal: Principal): void {
+    if (
+      !isCompanyManagerRole(principal.role) &&
+      !isFieldOperatorRole(principal.role)
+    ) {
+      reject('orders_forbidden');
+    }
+  }
+
   async listOrders(principal: Principal, query: OrdersListQuery) {
-    this.assertManagerAccess(principal);
+    this.assertOrderReadAccess(principal);
+    const scopedQuery: OrdersListQuery = isCompanyManagerRole(principal.role)
+      ? query
+      : { ...query, membershipId: principal.membershipId, linkStatus: 'linked' };
 
     return this.prisma.readTransaction(async (tx) => {
-      const baseWhere = this.buildWhere(principal.companyId, query, false);
-      const filteredWhere = this.buildWhere(principal.companyId, query, true);
+      const baseWhere = this.buildWhere(principal.companyId, scopedQuery, false);
+      const filteredWhere = this.buildWhere(principal.companyId, scopedQuery, true);
 
       const [
         total,
@@ -322,7 +360,7 @@ export class OrdersService {
           enTransito,
           pendientes,
           observados,
-          pendingLinks,
+          pendingLinks: isCompanyManagerRole(principal.role) ? pendingLinks : 0,
         },
         lastSyncAt: integration?.lastSyncAt?.toISOString() ?? null,
       };
@@ -330,11 +368,17 @@ export class OrdersService {
   }
 
   async getOrderDetail(principal: Principal, orderId: string) {
-    this.assertManagerAccess(principal);
+    this.assertOrderReadAccess(principal);
 
     return this.prisma.readTransaction(async (tx) => {
       const order = await tx.trackedOrder.findFirst({
-        where: { id: orderId, companyId: principal.companyId },
+        where: {
+          id: orderId,
+          companyId: principal.companyId,
+          ...(!isCompanyManagerRole(principal.role)
+            ? { membershipId: principal.membershipId }
+            : {}),
+        },
         include: {
           membership: {
             select: {

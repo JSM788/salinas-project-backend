@@ -104,6 +104,15 @@ export class WorkdaysController {
 
   @Endpoint({
     method: 'get',
+    path: 'close-reasons',
+    output: z.array(pauseReasonResponseSchema),
+  })
+  listCloseReasons(@CurrentPrincipal() principal: Principal) {
+    return this.workdays.listCloseReasons(principal);
+  }
+
+  @Endpoint({
+    method: 'get',
     path: 'workday/pause',
     output: workdayPauseResponseSchema.nullable(),
   })

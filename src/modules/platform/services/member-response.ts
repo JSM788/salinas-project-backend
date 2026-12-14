@@ -38,6 +38,7 @@ export function memberResponse(member: MembershipWithUser & { invitations?: Invi
     email: member.user.email,
     role: member.role,
     active: member.active,
+    visitLimitOverride: member.visitLimitOverride ?? null,
     isPlatformOwner: member.user.isPlatformOwner,
     ...memberInvitationResponse(member),
   });
